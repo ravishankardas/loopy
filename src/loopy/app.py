@@ -42,6 +42,44 @@ PREVIEW_EVERY = 0.16
 SNAKE_ANSWER_SECONDS = 30 # "still playing snake?" with no answer: close it
 
 
+class _ReadAhead:
+    """Passes the user's words so far to the brain while they talk (newest
+    only, on its own thread), so the reply starts with most of them already
+    read. Open only while an utterance is going on: words arriving after it
+    ended would undo the reply's cache."""
+
+    def __init__(self, brain: "Brain"):
+        self._brain = brain
+        self._cond = threading.Condition()
+        self._open = False
+        self._text: str | None = None
+        threading.Thread(target=self._run, name="loopy-read-ahead", daemon=True).start()
+
+    def start(self) -> None:
+        with self._cond:
+            self._open = True
+
+    def stop(self) -> None:
+        with self._cond:
+            self._open, self._text = False, None
+
+    def offer(self, heard: str) -> None:
+        woke, rest = wake.split_wake(heard)
+        message = (rest if woke else heard).strip()   # what think() would get
+        with self._cond:
+            if self._open and message:
+                self._text = message
+                self._cond.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._text is None:
+                    self._cond.wait()
+                text, self._text = self._text, None
+            self._brain.read_ahead(text)
+
+
 def _log(text: str = "") -> None:
     """One line of the conversation: in the terminal and the log file."""
     logger.opt(depth=1).info(text)  # depth=1: report the caller's file:line, not this helper's
@@ -147,6 +185,7 @@ class Assistant(QObject):
 
         # Brain: loading takes ~20 s, so start it now in the background.
         self.brain: Brain | None = None
+        self.read_ahead: _ReadAhead | None = None
         if models.llm_installed():
             from loopy import brain as brain_module
 
@@ -164,6 +203,7 @@ class Assistant(QObject):
                     self._brain_ready.emit("")
 
             threading.Thread(target=load_brain, daemon=True).start()
+            self.read_ahead = _ReadAhead(brain)
 
         # Ears: always-on listener -> Whisper.
         self.transcriber: Transcriber | None = None
@@ -180,10 +220,20 @@ class Assistant(QObject):
             # Streaming: the words appear as the user talks (a small preview
             # model), and the accurate final text is made while they pause,
             # so it's ready as soon as they stop. See stt.Preview / LiveTranscription.
-            self.live = live = stt.LiveTranscription(self.transcriber)
+            # Both also go to the brain, which reads the words while the user
+            # is still talking (see _ReadAhead): Whisper's text at each pause,
+            # the preview's in between.
+            read_ahead = self.read_ahead
+            self.live = live = stt.LiveTranscription(self.transcriber,
+                                                     on_partial=read_ahead.offer if read_ahead else None)
             if models.preview_installed():
+                def heard_so_far(text: str) -> None:
+                    self._hearing_so_far.emit(text)
+                    if read_ahead:
+                        read_ahead.offer(text)
+
                 self.preview = stt.Preview(lambda: stt.load_streaming_model(models.preview_path()),
-                                           on_text=self._hearing_so_far.emit)
+                                           on_text=heard_so_far)
             preview = self.preview
 
             def paused(audio: np.ndarray, speech_end: int) -> None:
@@ -341,6 +391,8 @@ class Assistant(QObject):
 
     def _on_speech_detected(self) -> None:
         self._hearing = True
+        if self.read_ahead and self.awake:
+            self.read_ahead.start()
         if not self.awake:
             self._refresh_status()  # asleep: show it heard something
             return
@@ -354,6 +406,8 @@ class Assistant(QObject):
         self._hearing = False
         # The listener calls this after END_FRAMES of silence: the speech ended that long ago.
         self._stopped_at = time.monotonic() - END_FRAMES * FRAME / SAMPLE_RATE
+        if self.read_ahead:
+            self.read_ahead.stop()     # from here on, the reply reads the words
         live = self.live
         assert live is not None, "speech only reaches here once the transcriber exists"
         if self.preview:

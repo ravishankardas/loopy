@@ -94,6 +94,10 @@ LLMS = [
     # the format llama.cpp's fastest CPU kernels are written for.
     LLM("gemma-3-4b-qat", "Gemma 3 4B Instruct QAT (Q4_0)", "bartowski/google_gemma-3-4b-it-qat-GGUF",
         "google_gemma-3-4b-it-qat-Q4_0.gguf", "2.4 GB", system_role=False),
+    # Gemma 3n: ~5B parameters but built to run like a 2B one (per-layer
+    # embeddings kept out of the way). ~1.3x faster replies than Gemma 3 4B on a laptop.
+    LLM("gemma-3n-e2b", "Gemma 3n E2B Instruct (Q4_K_M)", "bartowski/google_gemma-3n-E2B-it-GGUF",
+        "google_gemma-3n-E2B-it-Q4_K_M.gguf", "2.8 GB", system_role=False),
 ]
 DEFAULT_LLM = LLMS[0]
 

@@ -6,7 +6,7 @@
     loopy setup               download the models (run once after pip install)
     loopy rebuild             redo the saved warm-up now (after a prompt change), so starts are fast
     loopy setup --voice ID    download a specific voice
-    loopy setup --model ID    download and use another conversation model (llama-3.2-3b, gemma-3-4b)
+    loopy setup --model ID    download and use another conversation model (llama-3.2-3b, gemma-3-4b, gemma-3n-e2b)
     loopy eval                score Loopy on scripted conversations (--speech: end to end)
     loopy voices              list available voices
     loopy say TEXT            speak a line, to test the voice

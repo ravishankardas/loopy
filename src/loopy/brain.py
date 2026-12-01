@@ -62,6 +62,8 @@ HISTORY_KEEP = 900     # tokens of recent conversation kept after a trim
 MAX_CHECK_ROUNDS = 3   # fact lookups per question (one fact at a time is fine)
 MAX_PLAY_TRIES = 3     # illegal tic-tac-toe moves before Loopy picks at random
 EMPTY_RETRIES = 2      # a reply with no words is asked for again this many times
+READ_AHEAD_HOLD = 2    # tokens at the end of the user's words so far not read ahead (may still change)
+READ_AHEAD_BATCH = 8   # tokens read ahead per step: a finished turn waits at most one step
 TEMPERATURE = 0.6      # randomness of replies; tests set 0 to make them repeatable
 
 # Snippy, sassy tic-tac-toe trash talk for the lines Loopy says itself (the
@@ -314,6 +316,8 @@ class Brain:
         self._history: list[dict] = []
         self.pending: str | None = None     # action Loopy asked about last turn
         self._prompt_tokens: int | None = None
+        self._formatter: Any = None          # the chat template, for read_ahead()
+        self._wanted = threading.Event()     # respond() is waiting for the model
         # Tic-tac-toe
         self.game: TicTacToe | None = None
         self.scores = {"you": 0, "draws": 0, "loopy": 0}
@@ -346,6 +350,7 @@ class Brain:
                 warmup = self._warmup_messages()
                 if not fresh and self._restore_warmup(warmup):
                     self.warmup_source = "saved"
+                    self._touch_weights()
                 else:
                     # llama.cpp reuses the shared start of the prompt between
                     # calls, so the system prompt is only processed this once.
@@ -353,6 +358,20 @@ class Brain:
                     self._save_warmup(warmup)
                     self.warmup_source = "fresh"
             return self._llm
+
+    def _touch_weights(self) -> None:
+        """Run the model once now, so its weights are read into memory at
+        startup: a restored warm-up doesn't touch them, and the first run
+        after it (the first reply, or a read-ahead it then waits for) would
+        spend seconds loading them from disk. Re-reads the last cached token:
+        the cache ends up exactly as restored."""
+        llm = self._llm
+        n = getattr(llm, "n_tokens", 0)
+        if llm is None or not isinstance(n, int) or n == 0:
+            return
+        last = int(llm.input_ids[n - 1])
+        llm.n_tokens = n - 1
+        llm.eval([last])
 
     # ------------------------------------------------------- saved warm-up
 
@@ -427,13 +446,77 @@ class Brain:
             self.game = None
             self.snake_open = False
 
+    def read_ahead(self, partial: str) -> None:
+        """While the user is still talking: read their words so far into the
+        model's cache, so respond() only reads what changed since (the last
+        few words, the end of the turn). Reading is ~4x faster than people
+        talk on a laptop CPU, so it keeps up. Changes nothing in the
+        conversation; skipped if the model is busy or not loaded yet."""
+        llm = self._llm
+        partial = partial.strip()
+        if llm is None or not partial or not self._lock.acquire(blocking=False):
+            return
+        try:
+            if self._wanted.is_set():
+                return
+            self._trim(llm)  # what respond() will do first anyway
+            tokens = self._user_turn_tokens(llm, partial)
+            if not tokens:
+                return
+            tokens = tokens[:-READ_AHEAD_HOLD]   # the last word may still grow ("go" -> "going")
+            cached = _cached_tokens(llm) or []
+            same = 0
+            for a, b in zip(cached, tokens, strict=False):
+                if a != b:
+                    break
+                same += 1
+            new = tokens[same:]
+            if not new:
+                return
+            llm.n_tokens = same          # drop what changed; eval() clears it from the cache
+            started = time.monotonic()
+            for i in range(0, len(new), READ_AHEAD_BATCH):
+                if self._wanted.is_set():
+                    break                # the user finished: respond() takes over
+                llm.eval(new[i:i + READ_AHEAD_BATCH])
+            logger.debug(f"[read ahead] {llm.n_tokens - same} tokens in {time.monotonic() - started:.1f} s"
+                         f" ({same} kept): {partial!r}")
+        except Exception:
+            logger.exception("[read ahead failed; the reply just reads everything at the end]")
+        finally:
+            self._lock.release()
+
+    def _user_turn_tokens(self, llm, partial: str) -> list[int] | None:
+        """The prompt respond(partial) would send, as tokens, cut just after
+        the user's words (before the end-of-turn markup). None if the model's
+        chat format isn't the one from its file (then it can't be predicted)."""
+        if getattr(llm, "chat_format", None) != "chat_template.default" or llm.chat_handler is not None:
+            return None
+        if self._formatter is None:
+            from llama_cpp.llama_chat_format import Jinja2ChatFormatter
+
+            eos, bos = llm.token_eos(), llm.token_bos()
+            self._formatter = Jinja2ChatFormatter(
+                template=llm.metadata["tokenizer.chat_template"],
+                eos_token=llm._model.token_get_text(eos) if eos != -1 else "",
+                bos_token=llm._model.token_get_text(bos) if bos != -1 else "",
+                stop_token_ids=[eos])
+        mark = "⁂LOOPY⁂"   # where the user's words end; templates may trim the text
+        result = self._formatter(messages=self._messages([*self._history, {"role": "user", "content": partial + mark}]))
+        cut = result.prompt.find(mark)
+        if cut < 0:
+            return None
+        return llm.tokenize(result.prompt[:cut].encode("utf-8"), add_bos=not result.added_special, special=True)
+
     def respond(self, text: str, on_text: TextOut, on_event: GameEvent | None = None) -> Turn:
         """Reply to `text`. The reply is passed to `on_text` piece by piece
         as the model writes it; a confirmed action is carried out before
         returning. Tic-tac-toe happenings are reported to `on_event` as they
         happen, so a board can show them live."""
         llm = self.load()
+        self._wanted.set()   # a read-ahead in progress stops at its next batch
         with self._lock:
+            self._wanted.clear()
             self._said = []
             self._on_text = on_text
             self._on_event = on_event or (lambda *_e: None)
