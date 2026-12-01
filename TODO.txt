@@ -19,6 +19,24 @@ Loopy TODO
       try use_mlock=True so the model stays in RAM.
     - Smaller quant (Q4_0 / Q3_K_M) only if quality holds up in the tests.
 
+[ ] Make read-ahead pay off with Gemma 3 4B
+    Read-ahead (5c15c86) reads the user's words into the model's cache while
+    they talk. With Gemma 3n E2B, sound came after ~3.2 s (median of 7 turns).
+    With Gemma 3 4B on 2026-12-01 it was break-even or worse vs ~4.2 s before:
+    - It competes with Whisper's pause pass for the CPU: final text came
+      at +1.3-1.7 s instead of +1.0 s.
+    - The live preview (NeMo) words rarely match Whisper's (case, commas,
+      digits), so most of what's read gets thrown away. It flip-flopped
+      between NeMo's and Whisper's versions, re-reading ~13 tokens each time.
+      12-22 tokens were still left to read at the end.
+    To try:
+    - Feed only Whisper's pause-pass text (not NeMo's).
+    - Don't read ahead while a Whisper pass is running.
+    - Re-measure with the [timing] log against the ~4.2 s baseline.
+    Also: the first turn after startup can still be slow (read 10 tokens
+    in 2.8 s) despite warming the weights at load; possibly memory
+    pressure while Whisper/Piper/NeMo load. Investigate.
+
 [ ] Fine-tune the conversation model (Llama 3.2 3B)
     Goal: personality and tag use ([none] / [ask: ...] / [do: ...]) baked in,
     so the system prompt can be much shorter (faster startup warm-up).
