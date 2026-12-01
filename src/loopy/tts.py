@@ -34,13 +34,15 @@ Callback = Callable[[], None] | None
 
 import time
 
-MIN_CHUNK_WORDS = 3       # never speak fewer words than this (unless it's the end)
-MIN_FIRST_WORDS = 2       # ...except the first chunk: start talking as soon as 2 words exist
-FIRST_PUNCT_WAIT = 0.15   # first chunk: once those exist, wait this long for a , or .
-                          # (measured: the old 3 words + 0.5 s cost ~1 s before Loopy spoke)
-PUNCT_WAIT = 0.2          # later chunks: same, but shorter than OUTPUT_LATENCY so the
-                          # audio already queued covers the wait (no gap)
-OUTPUT_LATENCY = 0.4      # seconds of audio buffered ahead; hides synthesis time
+# Piper starts its intonation afresh for every chunk, so tiny chunks sound
+# robotic (reported with 2-3 word chunks): speak whole phrases, cut at
+# punctuation. Only the first chunk is short, so Loopy starts talking quickly.
+MIN_FIRST_WORDS = 3       # the first chunk: start once 3 words exist...
+FIRST_PUNCT_WAIT = 0.35   # ...and a , or . arrives, or this long has passed
+MIN_CHUNK_WORDS = 6       # later chunks: whole phrases of at least this many words...
+PUNCT_WAIT = 1.0          # ...waiting this long for punctuation; the previous chunk
+                          # (6+ words, 2+ s of audio) is still playing meanwhile
+OUTPUT_LATENCY = 0.4      # seconds of audio buffered in the sound device
 _BOUNDARY = re.compile(r"[.!?;:,](?=\s)")
 
 
@@ -224,44 +226,51 @@ class Speaker:
                 self._current = None
 
     def _play(self, s: SpeechStream) -> None:
+        """Synthesis runs ahead on its own thread, while the audio plays: with
+        Gemma busy on every core, synthesizing a chunk can take longer than
+        the audio left in the device, and speech used to stop and start."""
         voice = self.load()
         self._stop.clear()
+        ready: queue.Queue = queue.Queue()   # ("text", chunk) / ("audio", piper chunk) / None at the end
+        threading.Thread(target=self._synthesize, args=(s, voice, ready), name="loopy-tts-synth",
+                         daemon=True).start()
         out = None
         started = False
         try:
-            first = True
-            while (text := s.take(first)) is not None:
-                first = False
-                while not self._free.wait(0.05):   # held (a clip is playing): wait
-                    if self._stop.is_set() or s._cancelled:
-                        break
+            while (item := ready.get()) is not None:
                 if self._stop.is_set():
                     break
-                if not started:
-                    started = True
-                    if s.on_start:
-                        s.on_start(text)
-                if s.on_chunk:
-                    s.on_chunk(text)
-                for chunk in voice.synthesize(text):
+                kind, data = item
+                if kind == "text":
+                    while not self._free.wait(0.05):   # held (a clip is playing): wait
+                        if self._stop.is_set() or s._cancelled:
+                            break
                     if self._stop.is_set():
                         break
-                    if out is None:
-                        out = sd.OutputStream(
-                            samplerate=chunk.sample_rate, channels=chunk.sample_channels,
-                            dtype="int16", latency=OUTPUT_LATENCY,
-                        )
-                        out.start()
-                    audio = chunk.audio_int16_array.reshape(-1, chunk.sample_channels)
-                    block = chunk.sample_rate // 10  # 100 ms, so stop() is snappy
-                    for i in range(0, len(audio), block):
-                        if self._stop.is_set():
-                            break
-                        if s.first_audio_at is None:
-                            s.first_audio_at = time.monotonic()
-                        if out.write(audio[i:i + block]):  # True = it had run dry
-                            self.underflows += 1
+                    if not started:
+                        started = True
+                        if s.on_start:
+                            s.on_start(data)
+                    if s.on_chunk:
+                        s.on_chunk(data)
+                    continue
+                if out is None:
+                    out = sd.OutputStream(
+                        samplerate=data.sample_rate, channels=data.sample_channels,
+                        dtype="int16", latency=OUTPUT_LATENCY,
+                    )
+                    out.start()
+                audio = data.audio_int16_array.reshape(-1, data.sample_channels)
+                block = data.sample_rate // 10  # 100 ms, so stop() is snappy
+                for i in range(0, len(audio), block):
+                    if self._stop.is_set():
+                        break
+                    if s.first_audio_at is None:
+                        s.first_audio_at = time.monotonic()
+                    if out.write(audio[i:i + block]):  # True = it had run dry
+                        self.underflows += 1
         finally:
+            s.cancel()   # the synthesis thread stops too, if it's still going
             if out is not None:
                 if self._stop.is_set():
                     out.abort()  # drop buffered audio
@@ -270,3 +279,18 @@ class Speaker:
                 out.close()
             if started and s.on_done:
                 s.on_done()
+
+    def _synthesize(self, s: SpeechStream, voice: PiperVoice, ready: queue.Queue) -> None:
+        try:
+            first = True
+            while (text := s.take(first)) is not None:
+                first = False
+                ready.put(("text", text))
+                for chunk in voice.synthesize(text):
+                    if self._stop.is_set() or s._cancelled:
+                        return
+                    ready.put(("audio", chunk))
+        except Exception as exc:
+            logger.exception(f"[speech synthesis failed: {exc}]")
+        finally:
+            ready.put(None)

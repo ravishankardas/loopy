@@ -188,8 +188,9 @@ class Assistant(QObject):
         self.read_ahead: _ReadAhead | None = None
         if models.llm_installed():
             from loopy import brain as brain_module
+            from loopy.memory import Memory
 
-            self.brain = brain = brain_module.Brain(models.llm_path())
+            self.brain = brain = brain_module.Brain(models.llm_path(), memory=Memory.load(models.memory_path()))
 
             def load_brain():
                 _log(f"Loading Loopy's brain ({models.active_llm().name})...")
@@ -201,6 +202,7 @@ class Assistant(QObject):
                     self._brain_ready.emit(repr(exc))
                 else:
                     self._brain_ready.emit("")
+                    brain.remember_unsaved()   # a conversation from before a quit: remember it now
 
             threading.Thread(target=load_brain, daemon=True).start()
             self.read_ahead = _ReadAhead(brain)
@@ -360,7 +362,9 @@ class Assistant(QObject):
         if self.speaker:
             self.speaker.stop()
         if self.brain:
-            self.brain.reset()  # a new wake-up starts a new conversation (and ends any game)
+            # A new wake-up starts a new conversation (and ends any game); this
+            # one is folded into Loopy's memory meanwhile (~20-30 s, in the background).
+            threading.Thread(target=self.brain.end_conversation, name="loopy-remember", daemon=True).start()
         if self.board:
             self.board.hide()
         if self.snake:
@@ -700,11 +704,19 @@ class Assistant(QObject):
         if self._brain_loaded and not self._game_on and not self._thinking:
             menu.addAction("Play tic-tac-toe", lambda: self.play_game("tic-tac-toe"))
             menu.addAction("Play snake", lambda: self.play_game("snake"))
+        if self.brain and self.brain.memory and not self.brain.memory.empty:
+            menu.addAction("Forget what you remember", self._forget)
         if self.awake:
             menu.addAction("Go to sleep", self.go_to_sleep)
         else:
             menu.addAction("Wake up", lambda: self.wake_up())
         self._add_voice_menu(menu)
+
+    def _forget(self) -> None:
+        if self.brain:
+            self.brain.forget_memory()
+            _log("       [memory] wiped")
+            self.mascot.show_bubble("Done. I've forgotten everything about our past chats.", 5000)
 
     # -------------------------------------------------------------- speech
 
@@ -840,6 +852,8 @@ class Assistant(QObject):
 
     def shutdown(self) -> None:
         self._sleep_timer.stop()
+        if self.brain:
+            self.brain.save_unsaved()   # remembered at the next start
         if self._clip:
             self._clip.stop()
         self._release_voice()

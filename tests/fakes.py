@@ -15,6 +15,9 @@ class FakeLlama:
         self.calls.append(list(messages))
         reply = self.replies.pop(0) if self.replies else "[none] (no more scripted replies)"
 
+        if not stream:
+            return {"choices": [{"message": {"role": "assistant", "content": reply}}]}
+
         def chunks():
             for i in range(0, len(reply), 3):  # 3 characters at a time, like tokens
                 yield {"choices": [{"delta": {"content": reply[i:i + 3]}}]}

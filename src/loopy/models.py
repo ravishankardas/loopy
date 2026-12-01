@@ -102,6 +102,11 @@ LLMS = [
 DEFAULT_LLM = LLMS[0]
 
 
+def memory_path() -> Path:
+    """What Loopy remembers from past conversations (see memory.py)."""
+    return DATA_DIR / "memory.json"
+
+
 def get_llm(llm_id: str | None) -> LLM | None:
     return next((m for m in LLMS if m.id == llm_id), None)
 

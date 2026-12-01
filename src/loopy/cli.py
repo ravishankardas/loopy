@@ -13,6 +13,7 @@
     loopy chat                talk to Loopy by typing (same brain, no mic needed)
     loopy hear                test the microphone, wake word and speech recognition
     loopy knock-test          hit the laptop and see whether Loopy notices
+    loopy memory              show what Loopy remembers from past conversations (--forget: wipe it)
 """
 
 import argparse
@@ -46,6 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     chat.add_argument("--speak", action="store_true", help="also speak Loopy's replies aloud")
     sub.add_parser("hear", help="test the microphone: prints what Loopy hears, live")
     sub.add_parser("knock-test", help="hit your laptop and see if Loopy notices (for tuning knock_peak)")
+    mem = sub.add_parser("memory", help="show what Loopy remembers from past conversations")
+    mem.add_argument("--forget", action="store_true", help="wipe it")
     ev = sub.add_parser("eval", help="score Loopy on scripted conversations with the real model, write a report")
     ev.add_argument("--repeat", type=int, default=1, help="run each case this many times (the model samples)")
     ev.add_argument("--only", help="only this category (safety, intent, facts, games, chat) or case id prefix")
@@ -71,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
         return _hear()
     if args.command == "knock-test":
         return _knock_test()
+    if args.command == "memory":
+        return _memory(args.forget)
     if args.command == "eval":
         return _eval(args.repeat, args.only, args.out, args.speech, args.model)
 
@@ -78,6 +83,25 @@ def main(argv: list[str] | None = None) -> int:
 
     games = {"tic-tac-toe": "tic-tac-toe", "ttt": "tic-tac-toe", "snake": "snake"}
     return run(start_with_game=games.get(args.command))
+
+
+def _memory(forget: bool) -> int:
+    from loopy import models
+    from loopy.memory import Memory
+
+    memory = Memory.load(models.memory_path())
+    if forget:
+        memory.forget()
+        logger.info("Loopy's memory is wiped.")
+        return 0
+    if memory.empty and not memory.unsaved:
+        logger.info("Loopy doesn't remember anything yet.")
+        return 0
+    logger.info(f"Loopy's memory ({models.memory_path()}):")
+    logger.info(memory.note() or "")
+    if memory.unsaved:
+        logger.info("(plus one conversation, remembered at the next start)")
+    return 0
 
 
 def _rebuild() -> int:
@@ -239,9 +263,12 @@ def _chat(speak: bool) -> int:
 
         speaker = Speaker(voice.path)
 
+    from loopy.memory import Memory
+
     logger.info("Loading Loopy's brain...")
-    brain = Brain(models.llm_path())
+    brain = Brain(models.llm_path(), memory=Memory.load(models.memory_path()))
     brain.load()
+    brain.remember_unsaved()   # a conversation from before a quit
     logger.info("Type to chat with Loopy. Ctrl+C to quit.")
     try:
         while True:
@@ -284,6 +311,11 @@ def _chat(speak: bool) -> int:
             if turn.result:
                 logger.info(f"  [{'done' if turn.result.ok else 'failed'}: {turn.result.message}]")
     except (KeyboardInterrupt, EOFError):
+        logger.info("Remembering this conversation...")
+        try:
+            brain.end_conversation()
+        except KeyboardInterrupt:
+            brain.save_unsaved()   # remembered next time
         logger.info("Bye!")
     finally:
         if speaker:

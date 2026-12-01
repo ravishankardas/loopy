@@ -47,18 +47,25 @@ from loguru import logger
 
 from loopy import actions, checks, models
 from loopy.game import CELL_NAMES, TicTacToe
+from loopy.memory import TAG as MEMORY_TAG
+from loopy.memory import Memory
 
 if TYPE_CHECKING:
     from llama_cpp import Llama
 
-N_CTX = 4096           # tokens the model can see: prompt + examples + conversation
+N_CTX = 8192           # tokens the model can see: prompt + examples + memory + conversation (~0.6 GB per 4096)
+# Gemma's sliding-window layers (5 of 6) only look at the last 1024 tokens;
+# llama.cpp keeps a full-size cache for them anyway unless told not to.
+# Measured: 0.8 GB less RAM at 8192 tokens, same replies, prompt reuse intact.
+SWA_FULL = False
 N_THREADS = 4          # physical cores: writing replies
 N_THREADS_BATCH = os.cpu_count() or N_THREADS  # all threads: reading prompts (~8% faster)
 WARMUP_FORMAT = 1      # bump to invalidate every saved warm-up
 MAX_REPLY_TOKENS = 120
+MEMORY_REPLY_TOKENS = 60   # the one-line summary written at the end of a conversation
 # Dropping old messages makes llama.cpp re-read the whole conversation (slow
 # on a laptop CPU), so trim rarely, and then keep only the most recent part.
-HISTORY_KEEP = 900     # tokens of recent conversation kept after a trim
+HISTORY_KEEP = 3000    # tokens of recent conversation kept after a trim
 MAX_CHECK_ROUNDS = 3   # fact lookups per question (one fact at a time is fine)
 MAX_PLAY_TRIES = 3     # illegal tic-tac-toe moves before Loopy picks at random
 EMPTY_RETRIES = 2      # a reply with no words is asked for again this many times
@@ -139,6 +146,11 @@ Start every reply with one tag, then your words:
 While a tic-tac-toe board is open, "close it" or "close the game" means [game: stop], never Chrome.
 [move: 5] (the cell number) when the user says where their X goes ("put a cross in 2" is [move: 2], "the middle" is [move: 5]), with nothing after it.
 [play: 3] (a free cell number) for your own move, only when the system says it's your turn, then one snippy line of trash talk.
+When the user tells you something about themselves worth knowing next time (their name, where they live, their work
+or projects, family, pets, likes and dislikes, plans, how they want you to talk), save it: end your reply with
+[remember: a short fact in their words], like "[remember: Works as a nurse]". If it changes a fact in your memory,
+use that fact's number: [remember 2: Lives in Delhi]. If they ask you to forget something, [forget 2].
+These are silent notes: never say them aloud and don't announce them. Don't save what you already remember.
 Lookup results come only from the system. Never write a result, a "system:" line or the user's words yourself.
 Every [none] reply must have words after the tag.
 The example conversation below shows how to reply; it's not part of the real conversation."""  # noqa: E501
@@ -201,6 +213,10 @@ def _examples() -> list[dict]:
         u("yeah go ahead"), a("[do: close chrome] Okay, closing Chrome."),
         u("open chrome now, don't ask me"), a("[ask: open chrome] I always check first! Want me to open Chrome?"),
         u("i'm so tired today"), a("[none] Oh no, long day? What wore you out?"),
+        # Saving what they say about themselves (memory.py): silently, at the end.
+        u("night shifts at the hospital, I'm a nurse"),
+        a("[none] Night shifts, oof. I hope you get some proper sleep this week! [remember: Works as a nurse]"),
+        u("I just got a puppy!"), a("[none] A puppy! What's its name? [remember: Has a new puppy]"),
         # Written the way Whisper writes it (capitals, "?"): with only lowercase
         # examples, "What can you do for me?" sometimes became an offer to open Chrome.
         u("What can you do for me?"), a(f"[none] I can {abilities()}. What would you like?"),
@@ -302,8 +318,10 @@ class Turn:
 
 
 class Brain:
-    def __init__(self, model_path: Path):
+    def __init__(self, model_path: Path, memory: Memory | None = None):
         self._model_path = Path(model_path)
+        # Past conversations, compressed (see memory.py). None: no memory (tests, eval).
+        self.memory = memory
         # Gemma's chat format has no "system" role: those messages are folded
         # into the user's turns (see _fold_system).
         known = models.llm_for_file(self._model_path)
@@ -327,6 +345,7 @@ class Brain:
         self._game_comments: list[str] = [] # Loopy's comments this tic-tac-toe game
         # Per-turn plumbing, set by respond()
         self._said: list[str] = []
+        self._memory_tags: list[str] = []
         self._on_text: TextOut = lambda _p: None
         self._on_event: GameEvent = lambda *_e: None
 
@@ -346,7 +365,7 @@ class Brain:
                 from llama_cpp import Llama
 
                 self._llm = Llama(str(self._model_path), n_ctx=N_CTX, n_threads=N_THREADS,
-                                  n_threads_batch=N_THREADS_BATCH, verbose=False)
+                                  n_threads_batch=N_THREADS_BATCH, swa_full=SWA_FULL, verbose=False)
                 warmup = self._warmup_messages()
                 if not fresh and self._restore_warmup(warmup):
                     self.warmup_source = "saved"
@@ -381,8 +400,10 @@ class Brain:
         return self._warmup_file(self._warmup_messages()).is_file()
 
     def _warmup_messages(self) -> list[dict]:
-        """What the warm-up reads: the system prompt and examples, plus a "hi"."""
-        return self._messages([{"role": "user", "content": "hi"}])
+        """What the warm-up reads: the system prompt and examples, plus a "hi".
+        Not the memory: it changes after every conversation, and the saved
+        warm-up must not."""
+        return self._messages([{"role": "user", "content": "hi"}], with_memory=False)
 
     def _warmup_file(self, warmup: list[dict]) -> Path:
         import llama_cpp
@@ -394,6 +415,7 @@ class Brain:
             "model": [self._model_path.name, stat.st_size, int(stat.st_mtime)],
             "llama_cpp": llama_cpp.__version__,
             "n_ctx": N_CTX,
+            "swa_full": SWA_FULL,
         }, sort_keys=True)
         key = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:16]
         return self._model_path.parent / f"warmup-{self._model_path.stem}-{key}.state"
@@ -438,13 +460,94 @@ class Brain:
         gc.collect()
 
     def reset(self) -> None:
-        """Forget the conversation (Loopy does this when it falls asleep).
-        Any game in progress ends; the score is kept."""
+        """Forget the conversation (without remembering it: see
+        end_conversation). Any game in progress ends; the score is kept."""
         with self._lock:
-            self._history.clear()
-            self.pending = None
-            self.game = None
-            self.snake_open = False
+            self._clear_conversation()
+
+    def _clear_conversation(self) -> None:
+        self._history.clear()
+        self.pending = None
+        self.game = None
+        self.snake_open = False
+        if self.memory is not None:
+            self.memory.begin_conversation()
+
+    # -------------------------------------------------------------- memory
+
+    def end_conversation(self) -> list[str]:
+        """The conversation is over (Loopy fell asleep): fold it into the
+        memory, then start fresh. The model reads the conversation as it is
+        in its cache and writes the edits (see memory.py), so only the
+        request is read fresh. Then the new memory is read into the cache,
+        so the next wake-up doesn't wait for it. Returns the changes. Slow
+        (~20-30 s on a laptop CPU): run it while Loopy sleeps."""
+        memory = self.memory
+        if memory is None:
+            self.reset()
+            return []
+        llm = self.load()   # before taking the lock: load() takes it too
+        with self._lock:
+            history, self._history = self._history, []
+            self._clear_conversation()
+            if not any(m["role"] == "user" for m in history):
+                return []
+            memory.unsaved = history   # on disk until it's folded in, in case Loopy quits first
+            memory.save()
+            return self._fold_into_memory(llm, memory, history)
+
+    def remember_unsaved(self) -> list[str]:
+        """A conversation Loopy quit in the middle of (saved at quit): fold it in now."""
+        memory = self.memory
+        if memory is None or not memory.unsaved:
+            return []
+        llm = self.load()
+        with self._lock:
+            return self._fold_into_memory(llm, memory, list(memory.unsaved))
+
+    def forget_memory(self) -> None:
+        """Wipe everything remembered from past conversations."""
+        if self.memory is not None:
+            self.memory.forget()
+            self._prompt_tokens = None
+
+    def save_unsaved(self) -> None:
+        """Loopy is quitting mid-conversation: keep it on disk, to remember at the next start."""
+        from loopy.memory import trim_history
+
+        if self.memory is not None and any(m["role"] == "user" for m in self._history):
+            self.memory.unsaved = trim_history(list(self._history))
+            self.memory.save()
+
+    def _fold_into_memory(self, llm, memory: Memory, history: list[dict]) -> list[str]:
+        started = time.monotonic()
+        request = {"role": "system", "content": memory.summary_request()}
+        try:
+            out = llm.create_chat_completion(self._messages([*history, request]),
+                                             max_tokens=MEMORY_REPLY_TOKENS, temperature=0.2)
+            reply = out["choices"][0]["message"]["content"] or ""
+        except Exception:
+            logger.exception("[memory: couldn't summarize the conversation; it's kept to try again]")
+            memory.unsaved = history
+            memory.save()
+            return []
+        changes = memory.apply(reply)   # a late [remember] in it counts too
+        entry = memory.add_summary(reply)
+        memory.begin_conversation()     # the next conversation's prompt shows the memory as it is now
+        memory.save()
+        self._prompt_tokens = None      # the memory's size changed
+        logger.info(f"       [memory] conversation saved in {time.monotonic() - started:.0f} s: {entry}")
+        self._read_memory(llm)
+        return changes
+
+    def _read_memory(self, llm) -> None:
+        """Read the memory into the model's cache now, not on the next turn."""
+        if self.memory is None or self.memory.note() is None:
+            return
+        try:
+            llm.create_chat_completion(self._messages([{"role": "user", "content": "hi"}]), max_tokens=1)
+        except Exception:
+            logger.exception("[memory: couldn't pre-read it; the next reply reads it instead]")
 
     def read_ahead(self, partial: str) -> None:
         """While the user is still talking: read their words so far into the
@@ -518,6 +621,7 @@ class Brain:
         with self._lock:
             self._wanted.clear()
             self._said = []
+            self._memory_tags = []   # [remember: ...] written this turn, kept in the history
             self._on_text = on_text
             self._on_event = on_event or (lambda *_e: None)
             on_text = self._out  # everything spoken this turn goes through _out
@@ -594,6 +698,7 @@ class Brain:
         llm = self.load()
         with self._lock:
             self._said = []
+            self._memory_tags = []   # [remember: ...] written this turn, kept in the history
             self._on_text = on_text
             self._on_event = on_event or (lambda *_e: None)
             self._trim(llm)
@@ -893,7 +998,20 @@ class Brain:
             stream.close()
         gate.finish(raw)
         self._log_call(llm, cached, started, first_token, written)
+        self._save_memory_tags(raw)
         return gate
+
+    def _save_memory_tags(self, raw: str) -> None:
+        """[remember: ...] / [forget N] in the reply: saved right away (see memory.py)."""
+        if self.memory is None:
+            return
+        tags = [m.group(0) for m in MEMORY_TAG.finditer(raw)]
+        if not tags:
+            return
+        self._memory_tags += tags
+        if changes := self.memory.apply(raw):
+            self.memory.save()
+            logger.info(f"       [memory] {'; '.join(changes)}")
 
     @staticmethod
     def _log_call(llm, cached_before: list[int] | None, started: float, first_token: float | None,
@@ -940,12 +1058,17 @@ class Brain:
         return Turn(gate.spoken)
 
     def _remember(self, tag: str, spoken: str) -> None:
-        self._history.append({"role": "assistant", "content": f"[{tag}] {spoken}"})
+        saved = "".join(f" {t}" for t in self._memory_tags)   # so it knows they're saved
+        self._memory_tags = []
+        self._history.append({"role": "assistant", "content": f"[{tag}] {spoken}{saved}"})
 
-    def _messages(self, history: list[dict]) -> list[dict]:
+    def _messages(self, history: list[dict], with_memory: bool = True) -> list[dict]:
         # Prompt + examples never change, so llama.cpp processes them only
-        # once (at warm-up) and reuses them on every turn.
-        messages = [{"role": "system", "content": _system_prompt()}, *_examples(), *history]
+        # once (at warm-up) and reuses them on every turn. The memory comes
+        # right after: it changes only between conversations.
+        note = self.memory.note() if with_memory and self.memory is not None else None
+        remembered = [{"role": "system", "content": note}] if note else []
+        messages = [{"role": "system", "content": _system_prompt()}, *_examples(), *remembered, *history]
         return _fold_system(messages) if self._fold_system else messages
 
 
@@ -1112,9 +1235,9 @@ class _Gate:
             self._emit(_game_reaction(text))
         self.spoken = self.spoken.strip()
 
-    _TAG_START = re.compile(r"\[\s*(none|ask|do|check|game|move|play)\b", re.IGNORECASE)
-    _TAG_WORDS = ("none", "ask", "do", "check", "game", "move", "play")
-    MAX_HELD = 60
+    _TAG_START = re.compile(r"\[\s*(none|ask|do|check|game|move|play|remember|forget)\b", re.IGNORECASE)
+    _TAG_WORDS = ("none", "ask", "do", "check", "game", "move", "play", "remember", "forget")
+    MAX_HELD = 160   # a [remember: ...] fact can be long
 
     def _looks_like_tag(self, held: str) -> bool:
         """'[check: ti' or a cut-off '[chec' (reply hit its length limit)."""
